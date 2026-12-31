@@ -6,9 +6,17 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
+from exp1_filtering import method_summary
 from exp2_decomposition import inverse_count_moments, lemma2
-from exp4_time_varying import PHASES
-from metrics import first_round, geometric_mean, mse_ratios
+from exp4_time_varying import PHASES, phase_summary
+from metrics import (
+    config_table,
+    first_round,
+    geometric_mean,
+    mr_by_round,
+    mse_ratios,
+    result_sheets,
+)
 from pakf import filter_gain, noise_std
 from pakf_exp_common import base_config, output_dir
 from runs import Scenario, check_config
@@ -58,7 +66,7 @@ class ReportingTests(unittest.TestCase):
             {
                 "dataset": "MNIST",
                 "scenario": "fixed_p",
-                "epsilon": 4,
+                "stream_id": 4,
                 "seed": [1, 2, 2, 1, 1],
                 "round": [5, 5, 5, 5, 0],
                 "method": ["PAKF", "DP-FedAvg", "PAKF", "DP-FedAvg", "PAKF"],
@@ -69,8 +77,63 @@ class ReportingTests(unittest.TestCase):
         ratios = paired.loc[paired["method"] == "PAKF", "mr"]
         self.assertEqual(list(ratios), [0.25, 1.0])
         self.assertAlmostEqual(geometric_mean(ratios), 0.5)
+        stats = mr_by_round(paired).set_index("method").loc["PAKF"]
+        self.assertEqual(stats.n_seeds, 2)
+        self.assertAlmostEqual(stats.mr_geomean, 0.5)
+        self.assertAlmostEqual(stats.mr_log_std, np.log(4) / np.sqrt(2))
+        frame.loc[1, "stream_id"] = 1
         with self.assertRaises(ValueError):
-            mse_ratios(frame.drop(index=1))
+            mse_ratios(frame)
+
+    def test_phases_without_checkins_have_no_gain_or_mr(self):
+        records = pd.DataFrame(
+            {
+                "dataset": "MNIST",
+                "scenario": "time_varying_p",
+                "stream_id": 1,
+                "seed": 2026,
+                "method": "PAKF",
+                "round": [1, 2, 3, 4],
+                "active_clients": [2, 0, 1, 0],
+                "gain": [0.6, None, 0.3, None],
+                "test_accuracy": [0.5, 0.5, 0.7, 0.7],
+            }
+        )
+        errors = records.loc[records["active_clients"] > 0].assign(estimation_mse=1.0)
+        baseline = errors.assign(method="DP-FedAvg", estimation_mse=4.0)
+        paired = mse_ratios(pd.concat([errors, baseline]))
+        tables = {"round": records, "accuracy": records}
+        phases = phase_summary(tables, paired, rounds=4)
+        phases = phases[phases["method"] == "PAKF"].set_index("phase")
+        self.assertEqual(phases.loc[3, "mr"], 0.25)
+        empty = phases.loc[[2, 4]]
+        self.assertTrue(empty[["mean_gain", "mean_estimation_mse", "mr"]].isna().all().all())
+        self.assertEqual(list(empty["mean_active_clients"]), [0, 0])
+        self.assertEqual(list(empty["mean_testing_accuracy"]), [0.5, 0.7])
+
+    def test_unobserved_second_half_is_not_zero_error(self):
+        initial = pd.DataFrame(
+            {
+                "dataset": "MNIST",
+                "scenario": "fixed_p",
+                "stream_id": 1,
+                "seed": [2026],
+                "round": 0,
+                "method": "PAKF",
+                "estimation_mse": 1.0,
+            }
+        )
+        summary = initial.assign(final_accuracy_last10_rounds=0.2, best_recorded_accuracy=0.2)
+        records = initial.assign(round=1, gain=None, test_accuracy=0.2)
+        tables = dict(summary=summary, gain=records, accuracy=records, mse=initial, round=records)
+        ratios = mse_ratios(initial)
+        stats = method_summary(tables, ratios, rounds=1)
+        sheets = result_sheets(tables, stats, ratios)
+        self.assertTrue(pd.isna(stats.loc[0, "mr_2nd_half"]))
+        self.assertTrue(sheets["mr_by_round"].empty)
+        self.assertEqual(sheets["gain_by_round"].loc[0, "n_seeds"], 0)
+        self.assertTrue(pd.isna(sheets["gain_by_round"].loc[0, "mean_gain"]))
+        self.assertEqual(sheets["accuracy_by_round"].loc[0, "mean_test_accuracy"], 0.2)
 
     def test_target_is_applied_to_the_mean_curve(self):
         curve = pd.DataFrame({"round": [5, 5, 10, 10], "test_accuracy": [0.8, 0.2, 0.7, 0.7]})
@@ -85,6 +148,15 @@ class ReportingTests(unittest.TestCase):
             self.assertEqual(len(schedule), cfg["num_rounds"])
             self.assertAlmostEqual(schedule.mean() * cfg["num_clients"], 30)
             np.testing.assert_array_equal(schedule[:: len(schedule) // 4], [0.5, 0.1, 0.4, 0.2])
+
+    def test_config_includes_scenario_overrides(self):
+        cfg = base_config("cifar10")
+        scenarios = [Scenario("default", 1.0, 4), Scenario("challenging", 4.0, 1, alpha=0.1)]
+        records = config_table(cfg, scenarios).set_index(["scenario", "parameter"])["value"]
+        self.assertEqual(float(records["default", "dirichlet_alpha"]), 0.5)
+        self.assertEqual(float(records["challenging", "dirichlet_alpha"]), 0.1)
+        self.assertEqual(float(records["challenging", "sigma_nom"]), 4.0)
+        self.assertEqual(int(records["challenging", "stream_id"]), 1)
 
     def test_quick_outputs_and_cache_protection(self):
         with TemporaryDirectory() as root:

@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from statistics import linear_regression
 
 import numpy as np
 import pandas as pd
@@ -23,7 +22,7 @@ SIGMA_NOM = 1.0
 P_REF = 0.3
 
 
-def experiment_settings(dataset, quick):
+def experiment_settings(dataset, quick, deterministic=False):
     base = common.base_config(dataset)
     cfg = {
         key: base[key]
@@ -61,6 +60,7 @@ def experiment_settings(dataset, quick):
         "sigma_nom": SIGMA_NOM,
         "p_ref": P_REF,
         "quick": quick,
+        "deterministic": deterministic,
         "noise_mode": "dimension_normalized_utility_proxy",
         "public_split_seed": PUBLIC_SPLIT_SEED,
         "public_train_fraction": PUBLIC_TRAIN_FRACTION,
@@ -82,6 +82,8 @@ def check_run(output, settings, data_dir):
         data_dir=str(data_dir.resolve()),
         device=str(common.DEVICE),
         torch_version=str(torch.__version__),
+        cuda_version=torch.version.cuda,
+        cudnn_version=torch.backends.cudnn.version() if common.DEVICE.type == "cuda" else None,
         numpy_version=np.__version__,
     )
     has_records = any((output / name).is_file() for name in ("batches.csv", "signal.csv"))
@@ -146,7 +148,7 @@ def make_checkpoints(dataset, cfg, data, epochs, folder, public_limit):
 
 
 def uniform_reference(dataset, cfg, data, partitions, state):
-    """Exact uniform-client loss gradient over complete protected client data."""
+    """Average full-client loss gradients with equal client weights for the bias diagnostic."""
     model = common.build_model(dataset)
     common.load_params(model, state)
     model.eval()
@@ -201,15 +203,15 @@ def evaluate_batch(dataset, cfg, data, partitions, state, reference, epoch, p, b
             mean.add_(delta / (repeat + 1))
             m2 += torch.dot(delta, aggregate - mean).item()
     variance = max(m2 / (repeats - 1), 0.0)
-    raw_bias = torch.sum((mean - reference) ** 2).item()
+    squared_bias = torch.sum((mean - reference) ** 2).item()
     return {
         "epoch": epoch,
         "p": p,
         "batch": batch,
         "repetitions": repeats,
         "V0": variance,
-        "bias_raw": raw_bias,
-        "bias_corrected": raw_bias - variance / repeats,
+        "squared_bias_uncorrected": squared_bias,
+        "squared_bias_corrected": squared_bias - variance / repeats,
         "mean_active_clients": total_count / repeats,
     }
 
@@ -264,6 +266,10 @@ def evaluate_signal(dataset, cfg, data, partitions, state, reference, epoch, rep
     grad_sq = torch.dot(reference, reference).item()
     inner = torch.dot(mean, reference).item()
     signal_sq = torch.dot(mean, mean).item() - trace_var
+    if not math.isfinite(signal_sq) or signal_sq <= 0:
+        raise ValueError(f"Invalid signal energy at epoch {epoch}: {signal_sq}")
+    if not math.isfinite(grad_sq) or grad_sq <= 0:
+        raise ValueError(f"Invalid reference gradient energy at epoch {epoch}: {grad_sq}")
     # Each client mean still contains the variance of its finite set of local paths.
     s_loc = loc_sum / n
     s_het = max(client_mean_sq / n - torch.dot(mean, mean).item() - (n - 1) / n**2 * var_sum, 0.0)
@@ -276,9 +282,10 @@ def evaluate_signal(dataset, cfg, data, partitions, state, reference, epoch, rep
         "inner": inner,
         "trace_var_mean": trace_var,
         "scale_c": inner / grad_sq,
-        "cos_theta": inner / math.sqrt(max(signal_sq, 1e-300) * grad_sq),
-        "bias_raw": torch.sum((mean - reference) ** 2).item() - trace_var,
-        "bias_directional": signal_sq - inner**2 / grad_sq,
+        "cos_theta": inner / math.sqrt(signal_sq * grad_sq),
+        "squared_bias_corrected": torch.sum((mean - reference) ** 2).item() - trace_var,
+        # Projecting onto the reference removes any difference in scale.
+        "directional_residual_sq": signal_sq - inner**2 / grad_sq,
         "s_loc": s_loc,
         "s_het": s_het,
         "clip_fraction": clipped_count / (n * repeats),
@@ -388,6 +395,8 @@ def collect_measurements(settings, data_dir, output):
 
 def inverse_count_moments(n, p):
     """Conditional on K>=1: nu1=E[1/K], nu2=E[1/K^2], phi=E[(N-K)/(K(N-1))]."""
+    if n < 2 or not 0 < p <= 1:
+        raise ValueError("The decomposition requires at least two clients and 0 < p <= 1.")
     weights = [math.comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(1, n + 1)]
     total = sum(weights)
     nu1 = sum(w / k for k, w in enumerate(weights, 1)) / total
@@ -396,251 +405,152 @@ def inverse_count_moments(n, p):
     return nu1, nu2, phi
 
 
-def fit_fluctuation(p, v0, n):
-    """Fit V0 as a diagnostic. The prediction uses independent client measurements."""
-    v0 = np.asarray(v0, dtype=float)
-    if len(v0) < 2 or not np.all(v0 > 0):
-        return np.array([np.nan, np.nan])
-    x = np.array([[m[0], m[2]] for m in (inverse_count_moments(n, q) for q in p)])
-    w = 1.0 / v0
-    design = torch.from_numpy(x * w[:, None])
-    target = torch.from_numpy(v0 * w)
-    coef = torch.linalg.lstsq(design, target, driver="gelsd").solution.numpy()
-    if np.any(coef < 0):
-        # A constrained optimum on the boundary uses only one term.
-        best = None
-        for j in range(2):
-            single = np.zeros(2)
-            single[j] = np.sum(x[:, j] * w**2 * v0) / np.sum((x[:, j] * w) ** 2)
-            error = np.sum(((x * single).sum(axis=1) / v0 - 1) ** 2)
-            if best is None or error < best[0]:
-                best = (error, single)
-        coef = best[1]
-    return coef
-
-
-def summarize(raw, cfg):
-    """Express the fluctuation and squared bias in units of C^2."""
-    n, scale = cfg["num_clients"], cfg["clipping_threshold"] ** 2
-    columns = ["V0", "bias_corrected", "mean_active_clients"]
-    checkpoints = raw.groupby(["epoch", "p"])[columns].mean().reset_index()
-    checkpoints["V0"] /= scale
-    checkpoints["bias_corrected"] /= scale
-    checkpoints = checkpoints.rename(columns={"V0": "V0_over_C2", "bias_corrected": "bias_over_C2"})
-    plateau = (SIGMA_NOM / (P_REF * n)) ** 2  # sigma_nom(p)^2/(Np)^2, independent of p
-    rows = []
-    for p, group in checkpoints.groupby("p", sort=True):
-        nu1, nu2, phi = inverse_count_moments(n, p)
-        sigma = SIGMA_NOM * p / P_REF
-        rows.append(
-            {
-                "p": p,
-                "checkpoints": len(group),
-                "sigma_nom": sigma,
-                "mean_active_clients": group["mean_active_clients"].mean(),
-                "nu1": nu1,
-                "nu2": nu2,
-                "phi": phi,
-                "V0_mean": group.V0_over_C2.mean(),
-                "V0_std": group.V0_over_C2.std(ddof=1),
-                "bias_mean": group.bias_over_C2.mean(),
-                "bias_std": group.bias_over_C2.std(ddof=1),
-                "V_DP": sigma**2 * nu2,
-                "V_DP_plateau": plateau,
-            }
-        )
-    summary = pd.DataFrame(rows)
-    coef = fit_fluctuation(summary.p, summary.V0_mean, n)
-    summary["V0_fit"] = coef[0] * summary.nu1 + coef[1] * summary.phi
-    summary["total_fluctuation"] = summary.V0_mean + summary.V_DP
-    grid = np.linspace(summary.p.min(), summary.p.max(), 41)
-    moments = [inverse_count_moments(n, q) for q in grid]
-    curve = pd.DataFrame(
-        {
-            "p": grid,
-            "V0_fit": [coef[0] * m[0] + coef[1] * m[2] for m in moments],
-            "V_DP": [(SIGMA_NOM * q / P_REF) ** 2 * m[1] for q, m in zip(grid, moments)],
-        }
-    )
-    return summary, checkpoints, coef, curve
-
-
-def paper_numbers(summary, coef, signal, rel, scale):
-    """Aggregate diagnostics over the participation grid."""
-    s = summary.set_index("p")
-    p = s.index.to_numpy()
-    ref = min(p, key=lambda q: abs(q - P_REF))
-    total = s.total_fluctuation
-    rows = []
-
-    def add(name, value, note=""):
-        rows.append({"quantity": name, "value": float(value), "note": note})
-
-    add(
-        "bias_variation_pct",
-        100 * (s.bias_mean.max() - s.bias_mean.min()) / s.bias_mean.mean(),
-        "(max-min)/mean of the squared bias over p",
-    )
-    if len(p) >= 2 and np.all(s.V0_mean > 0):
-        add(
-            "V0_loglog_slope",
-            linear_regression(np.log(p), np.log(s.V0_mean)).slope,
-            "slope of log V0 versus log p",
-        )
-    add("fit_s_loc", coef[0], "least-squares fit, units C^2")
-    add("fit_s_het", coef[1], "least-squares fit, units C^2")
-    add(
-        "fit_max_rel_error_pct",
-        100 * np.max(np.abs(s.V0_fit / s.V0_mean - 1)),
-        "largest |fit/V0 - 1| over p",
-    )
-    for q in p:
-        add(
-            f"VDP_premium_pct_p{q:g}",
-            100 * (s.V_DP[q] / s.V_DP_plateau[q] - 1),
-            "(Np)^2 nu2(p) - 1",
-        )
-    for q in p:
-        add(f"V0_over_VDP_p{q:g}", s.V0_mean[q] / s.V_DP[q])
-    add(
-        f"bias_over_total_fluct_p{ref:g}",
-        s.bias_mean[ref] / total[ref],
-        "squared bias / (V0 + V_DP)",
-    )
-    add(f"total_fluct_drop_pct_p{p[0]:g}_to_p{ref:g}", 100 * (1 - total[ref] / total[p[0]]))
-    add(f"total_fluct_drop_pct_p{ref:g}_to_p{p[-1]:g}", 100 * (1 - total[p[-1]] / total[ref]))
-    a_hat, c_dp = coef.sum(), s.V_DP_plateau.iloc[0]
-    add("A_hat", a_hat, "s_loc + s_het, units C^2")
-    add("C_DP", c_dp, "(SIGMA_NOM/(P_REF*N))^2, units C^2")
-    add("C_DP_over_A_hat", c_dp / a_hat)
-    add(
-        "premium_level_ratio",
-        (a_hat + 3 * c_dp) / a_hat,
-        "(A_hat + 3 C_DP)/A_hat, coefficient 3 of the schedule",
-    )
-    add(
-        "p_star_multiplier",
-        np.sqrt((a_hat + 3 * c_dp) / a_hat),
-        "first-order p* with / without the premium",
-    )
-    for _, s in signal.sort_values("epoch").iterrows():
-        e = int(s.epoch)
-        add(
-            f"scale_c_epoch{e}", s.scale_c, "<E z, grad F>/||grad F||^2, from momentum and clipping"
-        )
-        add(f"cos_theta_epoch{e}", s.cos_theta, "cosine between E z and grad F")
-        add(f"clip_fraction_epoch{e}", s.clip_fraction, "fraction of clipped local directions")
-    r = rel.set_index("p")
-    for q in r.index:
-        add(f"NSR_total_p{q:g}", r.total_rel_mean[q], "(V0 + V_DP)/||E z||^2 of a single release")
-    add(
-        "directional_bias_rel",
-        r.bias_dir_rel_mean.iloc[0],
-        "||E z - c* grad F||^2/||E z||^2 = sin^2(theta)",
-    )
-    for _, s in signal.sort_values("epoch").iterrows():
-        add(
-            f"s_loc_over_C2_epoch{int(s.epoch)}",
-            s.s_loc / scale,
-            "Lemma 2 constant, measured over all clients",
-        )
-        add(
-            f"s_het_over_C2_epoch{int(s.epoch)}",
-            s.s_het / scale,
-            "Lemma 2 constant, measured over all clients",
-        )
-    add(
-        "lemma2_pred_max_rel_error_pct",
-        100 * (r.V0_rel_pred / r.V0_rel_mean - 1).abs().max(),
-        "largest |prediction/measured - 1| over p, no fitting",
-    )
-    return pd.DataFrame(rows)
-
-
-def relative_summary(checkpoints, signal, summary, cfg):
-    """Normalize by the signal energy at each checkpoint before averaging."""
-    scale = cfg["clipping_threshold"] ** 2
-    n = cfg["num_clients"]
-    cols = ["epoch", "signal_sq", "bias_directional", "s_loc", "s_het"]
-    ck = checkpoints.merge(signal[cols], on="epoch")
-    ck["V0_rel"] = ck.V0_over_C2 * scale / ck.signal_sq
-    ck["V_DP_rel"] = ck.p.map(summary.set_index("p")["V_DP"]) * scale / ck.signal_sq
-    ck["total_rel"] = ck.V0_rel + ck.V_DP_rel
-    ck["bias_dir_rel"] = ck.bias_directional / ck.signal_sq
-    ck["deviation_rel"] = ck.bias_over_C2 * scale / ck.signal_sq
-    lemma = [lemma2(n, q, a, b) for q, a, b in zip(ck.p, ck.s_loc, ck.s_het)]
-    ck["V0_rel_pred"] = [v / sq for v, sq in zip(lemma, ck.signal_sq)]
-    ck["V0_pred_C2"] = [v / scale for v in lemma]
-    rows = []
-    for p, group in ck.groupby("p", sort=True):
-        row = {"p": p, "checkpoints": len(group)}
-        for name in ("total_rel", "V0_rel", "V_DP_rel", "bias_dir_rel", "deviation_rel"):
-            row[f"{name}_mean"] = group[name].mean()
-            row[f"{name}_std"] = group[name].std(ddof=1)
-        row["V0_rel_pred"] = group.V0_rel_pred.mean()
-        row["V0_pred_C2"] = group.V0_pred_C2.mean()
-        rows.append(row)
-    rel = pd.DataFrame(rows)
-    coef = fit_fluctuation(rel.p, rel.V0_rel_mean, n)
-    moments = [inverse_count_moments(n, q) for q in rel.p]
-    rel["V0_rel_fit"] = [coef[0] * m[0] + coef[1] * m[2] for m in moments]
-    grid = np.linspace(rel.p.min(), rel.p.max(), 41)
-    curve = pd.DataFrame(
-        {
-            "p": grid,
-            "V0_rel_fit": [
-                coef[0] * m[0] + coef[1] * m[2] for m in (inverse_count_moments(n, q) for q in grid)
-            ],
-        }
-    )
-    per_ck = signal.set_index("epoch").loc[sorted(set(ck.epoch))]
-    curve["V0_rel_pred"] = [
-        np.mean(
-            [
-                lemma2(n, q, a, b) / sq
-                for a, b, sq in zip(per_ck.s_loc, per_ck.s_het, per_ck.signal_sq)
-            ]
-        )
-        for q in grid
-    ]
-    curve["V0_pred_C2"] = [
-        np.mean([lemma2(n, q, a, b) / scale for a, b in zip(per_ck.s_loc, per_ck.s_het)])
-        for q in grid
-    ]
-    return rel, curve
-
-
 def lemma2(n, p, s_loc, s_het):
     """Lemma 2: V0(p) = s_loc * E[1/K] + s_het * E[(N-K)/(K(N-1))], conditional on K>=1."""
     nu1, _, phi = inverse_count_moments(n, p)
     return s_loc * nu1 + s_het * phi
 
 
-def export_results(raw, signal, settings, output):
-    cfg = settings["cfg"]
-    if not np.isfinite(raw[["V0", "bias_corrected"]]).all().all():
-        raise ValueError("Non-finite variance or bias in batches.csv.")
+def checkpoint_statistics(raw, signal, cfg):
+    """Average independent batches at each frozen model before pooling checkpoints."""
+    if not np.isfinite(raw[["V0", "squared_bias_corrected"]]).all().all():
+        raise ValueError("Non-finite variance or squared bias in batches.csv.")
     if not np.isfinite(signal[["signal_sq", "s_loc", "s_het"]]).all().all():
         raise ValueError("Non-finite signal estimate in signal.csv.")
-    summary, checkpoints, coef, curve = summarize(raw, cfg)
-    rel, curve_rel = relative_summary(checkpoints, signal, summary, cfg)
-    summary["V0_pred"] = summary.p.map(rel.set_index("p")["V0_pred_C2"])
-    curve["V0_pred"] = curve_rel["V0_pred_C2"].to_numpy()
+    if (signal["signal_sq"] <= 0).any():
+        raise ValueError("Signal energy must be positive at every checkpoint.")
+    if set(raw["epoch"]) != set(signal["epoch"]):
+        raise ValueError("Expected full-participation measurements at every checkpoint.")
+
+    measurements = ["V0", "squared_bias_corrected", "mean_active_clients"]
+    grouped = raw.groupby(["epoch", "p"], as_index=False)[measurements].mean()
+    ck = grouped.merge(
+        signal[["epoch", "signal_sq", "s_loc", "s_het"]], on="epoch", validate="many_to_one"
+    )
+    scale = cfg["clipping_threshold"] ** 2
+    ck["V0_over_C2"] = ck["V0"] / scale
+    ck["squared_bias_over_C2"] = ck["squared_bias_corrected"] / scale
+    ck["V0_rel"] = ck["V0"] / ck["signal_sq"]
+    ck["squared_bias_rel"] = ck["squared_bias_corrected"] / ck["signal_sq"]
+    return ck
+
+
+def predict(p, signal, cfg):
+    """Compute the noiseless and Gaussian terms from full participation and the count law."""
+    n = cfg["num_clients"]
+    scale = cfg["clipping_threshold"] ** 2
+    nu1, nu2, phi = inverse_count_moments(n, p)
+    sigma = SIGMA_NOM * p / P_REF
+    predicted = lemma2(n, p, signal["s_loc"], signal["s_het"])
+    gaussian = sigma**2 * nu2
+    return {
+        "p": p,
+        "sigma_nom": sigma,
+        "nu1": nu1,
+        "nu2": nu2,
+        "phi": phi,
+        "V0_pred": predicted.mean() / scale,
+        "V_DP": gaussian,
+        "V0_rel_pred": (predicted / signal["signal_sq"]).mean(),
+        "V_DP_rel_mean": (gaussian * scale / signal["signal_sq"]).mean(),
+    }
+
+
+def summarize(raw, signal, cfg):
+    """Report one table in units of C^2 and one normalized by checkpoint signal energy."""
+    ck = checkpoint_statistics(raw, signal, cfg)
+    rows, relative_rows = [], []
+    for p, group in ck.groupby("p", sort=True):
+        prediction = predict(p, signal, cfg)
+        dp_rel = prediction["V_DP"] * cfg["clipping_threshold"] ** 2 / group["signal_sq"]
+        total_rel = group["V0_rel"] + dp_rel
+        measured = group["V0_rel"].mean()
+        if measured <= 0:
+            raise ValueError(f"Relative prediction error is undefined for zero variance at p={p}.")
+        relative_rows.append(
+            {
+                "p": p,
+                "checkpoints": len(group),
+                "V0_rel_mean": measured,
+                "V0_rel_std": group["V0_rel"].std(),
+                "V0_rel_pred": prediction["V0_rel_pred"],
+                "V_DP_rel_mean": dp_rel.mean(),
+                "V_DP_rel_std": dp_rel.std(),
+                "total_rel_mean": total_rel.mean(),
+                "total_rel_std": total_rel.std(),
+                "squared_bias_rel_mean": group["squared_bias_rel"].mean(),
+                "squared_bias_rel_std": group["squared_bias_rel"].std(),
+                "prediction_error_pct": 100 * abs(prediction["V0_rel_pred"] / measured - 1),
+                "dp_share_pct": 100 * dp_rel.mean() / total_rel.mean(),
+            }
+        )
+        rows.append(
+            {
+                "p": p,
+                "checkpoints": len(group),
+                "sigma_nom": prediction["sigma_nom"],
+                "mean_active_clients": group["mean_active_clients"].mean(),
+                "nu1": prediction["nu1"],
+                "nu2": prediction["nu2"],
+                "phi": prediction["phi"],
+                "V0_mean": group["V0_over_C2"].mean(),
+                "V0_std": group["V0_over_C2"].std(),
+                "V0_pred": prediction["V0_pred"],
+                "V_DP": prediction["V_DP"],
+                "total_fluctuation": group["V0_over_C2"].mean() + prediction["V_DP"],
+                "squared_bias_mean": group["squared_bias_over_C2"].mean(),
+                "squared_bias_std": group["squared_bias_over_C2"].std(),
+            }
+        )
+
+    grid = np.linspace(ck.p.min(), ck.p.max(), 41)
+    curve = pd.DataFrame([predict(p, signal, cfg) for p in grid])
+    return pd.DataFrame(rows), pd.DataFrame(relative_rows), ck, curve
+
+
+def paper_numbers(relative):
+    """Statistics in Fig. 3, all based on the same checkpoint normalization."""
+    table = relative.set_index("p").sort_index()
+    numbers = {
+        "lemma2_pred_max_rel_error_pct": table["prediction_error_pct"].max(),
+        "dp_share_min_pct": table["dp_share_pct"].min(),
+        "dp_share_max_pct": table["dp_share_pct"].max(),
+    }
+    for p, row in table.iterrows():
+        numbers[f"prediction_error_pct_p{p:g}"] = row["prediction_error_pct"]
+        numbers[f"dp_share_pct_p{p:g}"] = row["dp_share_pct"]
+
+    total = table["total_rel_mean"]
+    for start, end in [(total.index.min(), P_REF), (P_REF, total.index.max())]:
+        if start < end and start in total.index and end in total.index:
+            key = f"total_rel_drop_pct_p{start:g}_to_p{end:g}"
+            numbers[key] = 100 * (1 - total.loc[end] / total.loc[start])
+    return pd.DataFrame(numbers.items(), columns=["quantity", "value"])
+
+
+def export_results(raw, signal, settings, output):
+    cfg = settings["cfg"]
+    summary, rel, checkpoints, curve = summarize(raw, signal, cfg)
     summary.to_csv(output / "summary.csv", index=False)
     rel.to_csv(output / "summary_rel.csv", index=False)
 
-    config = [{"parameter": k, "value": str(v)} for k, v in settings.items() if k != "cfg"]
-    config.extend({"parameter": f"cfg.{k}", "value": str(v)} for k, v in cfg.items())
+    shared = {k: v for k, v in settings.items() if k not in {"cfg", "sigma_nom"}}
+    shared.update(cfg, sigma_nom_at_p_ref=settings["sigma_nom"])
+    config = [("all", key, str(value)) for key, value in sorted(shared.items())]
+    for row in summary.itertuples():
+        scenario = f"p={row.p:.2f}"
+        config.append((scenario, "participation_probability", str(row.p)))
+        config.append((scenario, "sigma_nom", str(row.sigma_nom)))
     sheets = {
         "summary": summary,
-        "fit_curve": curve,
+        "prediction_curve": curve[["p", "V0_pred", "V_DP"]],
         "summary_rel": rel,
-        "fit_curve_rel": curve_rel,
+        "prediction_curve_rel": curve[["p", "V0_rel_pred", "V_DP_rel_mean"]],
         "signal": signal,
-        "paper_numbers": paper_numbers(summary, coef, signal, rel, cfg["clipping_threshold"] ** 2),
+        "paper_numbers": paper_numbers(rel),
         "checkpoints": checkpoints,
         "batches": raw,
-        "config": pd.DataFrame(config),
+        "config": pd.DataFrame(config, columns=["scenario", "parameter", "value"]),
     }
     path = output / f"exp2_decomposition_{settings['dataset']}.xlsx"
     temporary = path.with_suffix(".tmp.xlsx")
@@ -654,10 +564,11 @@ def export_results(raw, signal, settings, output):
 def main():
     parser = common.experiment_parser(__doc__)
     args = parser.parse_args()
+    common.configure_determinism(args.deterministic)
     if not args.data_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory {args.data_dir} not found. Set --data-dir.")
     output = common.output_dir(args, "exp2_decomposition")
-    settings = experiment_settings(args.dataset, args.quick)
+    settings = experiment_settings(args.dataset, args.quick, args.deterministic)
     check_run(output, settings, args.data_dir)
     raw, signal = collect_measurements(settings, args.data_dir, output)
     export_results(raw, signal, settings, output)

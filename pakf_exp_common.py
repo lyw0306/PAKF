@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import math
+import os
 import random
 import struct
 import time
@@ -31,6 +32,15 @@ if torch.cuda.is_available():
     torch.backends.cudnn.conv.fp32_precision = "tf32"
 
 
+def configure_determinism(enabled: bool) -> None:
+    """Opt in before the first CUDA operation. Keep the paper defaults otherwise."""
+    if enabled:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -49,6 +59,11 @@ def experiment_parser(description):
         "--output-dir", type=Path, default=RESULT_DIR, help="Root for experiment outputs"
     )
     parser.add_argument("--quick", action="store_true", help="Run a small check on real data")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Require deterministic PyTorch operations and disable cuDNN benchmarking",
+    )
     return parser
 
 
@@ -403,19 +418,15 @@ def state_mse(
 
 
 def estimation_error_metrics(estimate, reference, parameter_dim):
-    """Reference-normalized error is distinct from the paired MSE ratio."""
+    """MSE per parameter at the current pre-update model."""
     mse = state_mse(estimate, reference, parameter_dim)
     reference_sq_norm = sum(
         float(torch.sum(v.detach().double() ** 2).item()) for v in reference.values()
     )
-    valid = math.isfinite(reference_sq_norm) and reference_sq_norm > 0 and math.isfinite(mse)
-    relative = mse * parameter_dim / reference_sq_norm if valid else float("nan")
     return {
         "estimation_mse": mse,
         "reference_sq_norm": reference_sq_norm,
         "reference_parameter_dim": int(parameter_dim),
-        "relative_estimation_error": relative,
-        "relative_error_valid": bool(valid and math.isfinite(relative)),
     }
 
 
@@ -647,6 +658,7 @@ def run_federated_once(
     previous_innovation = {method: 0.0 for method in methods}
     average_k = cfg["num_clients"] * float(np.mean(p_schedule))
 
+    update_count = 0
     if "DP-FedAdam" in methods:
         adam_m = zeros_like_params(base_model)
         adam_v = zeros_like_params(base_model)
@@ -655,11 +667,10 @@ def run_federated_once(
     final_windows = {method: [] for method in methods}
 
     def record_key(method, round_id):
-        # In the original workbooks epsilon identifies a random stream.
         return {
             "dataset": cfg["dataset"],
             "scenario": scenario,
-            "epsilon": stream_id,
+            "stream_id": stream_id,
             "method": method,
             "seed": seed,
             "round": round_id,
@@ -689,15 +700,16 @@ def run_federated_once(
     for round_id in range(1, cfg["num_rounds"] + 1):
         p_t = float(p_schedule[round_id - 1])
         active = np.where(rng_active.random(cfg["num_clients"]) < p_t)[0]
-        # The training simulator falls back to one client for an empty draw.
-        if len(active) == 0:
-            active = np.asarray([rng_active.integers(0, cfg["num_clients"])])
         active_count = len(active)
         local_lr = scheduled_lr(cfg, round_id)
-        common_noise = random_like_params(base_model, noise_generator)
-        std = noise_std(sigma_nom, clipping_threshold, active_count, parameter_dim)
-        mse_eval_round = compute_mse and (
-            round_id % cfg["reference_interval"] == 0 or round_id == cfg["num_rounds"]
+        if active_count:
+            update_count += 1
+            common_noise = random_like_params(base_model, noise_generator)
+            std = noise_std(sigma_nom, clipping_threshold, active_count, parameter_dim)
+        mse_eval_round = (
+            active_count > 0
+            and compute_mse
+            and (round_id % cfg["reference_interval"] == 0 or round_id == cfg["num_rounds"])
         )
         # Each reference belongs to that method's model before the update.
         references_for_mse = (
@@ -709,7 +721,48 @@ def run_federated_once(
             else {}
         )
 
+        diagnostics_by_method = {}
         for method in methods:
+            key = record_key(method, round_id)
+            gain_row = {**key, "gain": None, "innovation_mse": None}
+            diagnostics = {
+                **gain_row,
+                "participation_probability": p_t,
+                "active_clients": active_count,
+                "noise_multiplier": sigma_nom,
+                "noise_std_per_coordinate": None,
+                "dp_noise_contribution": None,
+                "clipping_threshold": clipping_threshold,
+                "clipping_fraction": None,
+                "mean_unclipped_direction_norm": None,
+                "local_learning_rate": local_lr,
+                "server_step_size": 0.0,
+                "final_window_accuracy": None,
+            }
+            gain_records.append(gain_row)
+            diagnostics_by_method[method] = diagnostics
+            if not active_count:
+                # Keep the evaluation schedule, but skip every model and filter update.
+                continue
+
+            gain = 1.0
+            if method == "DP-FedAdam":
+                gain = None
+            elif method == "DP-FedAvg-EMA":
+                gain = cfg["ema_gain"]
+            elif method in {"PAKF", "PAKF-AvgK", "DiSK-FL"}:
+                gain, filter_p[method] = filter_gain(
+                    method,
+                    filter_p[method],
+                    previous_innovation[method],
+                    pilot_var,
+                    active_count,
+                    average_k,
+                    sigma_nom,
+                    parameter_dim,
+                    cfg,
+                )
+
             prox_mu = cfg["prox_mu"] if method == "DP-FedProx" else 0.0
             observation, clip_fraction, mean_norm = aggregate_directions(
                 dataset_name,
@@ -724,26 +777,11 @@ def run_federated_once(
                 prox_mu=prox_mu,
             )
             observation = add_scaled(observation, common_noise, std)
-            gain = 1.0
-            innovation = state_mse(observation, g_hat[method], parameter_dim)
+            innovation = None
             if method in {"DP-FedAvg", "DP-FedProx"}:
                 direction = observation
-            elif method == "DP-FedAvg-EMA":
-                gain = cfg["ema_gain"]
-                g_hat[method] = convex_combine(g_hat[method], observation, gain)
-                direction = g_hat[method]
-            elif method in {"PAKF", "PAKF-AvgK", "DiSK-FL"}:
-                gain, filter_p[method] = filter_gain(
-                    method,
-                    filter_p[method],
-                    previous_innovation[method],
-                    pilot_var,
-                    active_count,
-                    average_k,
-                    sigma_nom,
-                    parameter_dim,
-                    cfg,
-                )
+            elif method in {"DP-FedAvg-EMA", "PAKF", "PAKF-AvgK", "DiSK-FL"}:
+                innovation = state_mse(observation, g_hat[method], parameter_dim)
                 previous_innovation[method] = innovation
                 g_hat[method] = convex_combine(g_hat[method], observation, gain)
                 direction = g_hat[method]
@@ -757,8 +795,8 @@ def run_federated_once(
                     (key, beta2 * adam_v[key] + (1.0 - beta2) * observation[key] ** 2)
                     for key in observation
                 )
-                m_hat = scale_state(adam_m, 1.0 / (1.0 - beta1**round_id))
-                v_hat = scale_state(adam_v, 1.0 / (1.0 - beta2**round_id))
+                m_hat = scale_state(adam_m, 1.0 / (1.0 - beta1**update_count))
+                v_hat = scale_state(adam_v, 1.0 / (1.0 - beta2**update_count))
                 direction = state_sqrt_div(m_hat, v_hat, cfg["adam_tau"])
             else:
                 raise ValueError(f"Unknown method: {method}")
@@ -779,29 +817,15 @@ def run_federated_once(
                 )
             apply_direction(models[method], direction, server_step)
 
-            gain_records.append(
-                {
-                    **record_key(method, round_id),
-                    "gain": gain,
-                    "innovation_mse": innovation,
-                }
-            )
-            round_records.append(
-                {
-                    **record_key(method, round_id),
-                    "participation_probability": p_t,
-                    "active_clients": active_count,
-                    "noise_multiplier": sigma_nom,
-                    "noise_std_per_coordinate": std,
-                    "dp_noise_contribution": parameter_dim * std**2,
-                    "clipping_threshold": clipping_threshold,
-                    "clipping_fraction": clip_fraction,
-                    "mean_unclipped_direction_norm": mean_norm,
-                    "local_learning_rate": local_lr,
-                    "server_step_size": server_step,
-                    "gain": gain,
-                    "innovation_mse": innovation,
-                }
+            gain_row.update(gain=gain, innovation_mse=innovation)
+            diagnostics.update(
+                noise_std_per_coordinate=std,
+                dp_noise_contribution=parameter_dim * std**2,
+                clipping_fraction=clip_fraction,
+                mean_unclipped_direction_norm=mean_norm,
+                server_step_size=server_step,
+                gain=gain,
+                innovation_mse=innovation,
             )
 
         regular_eval = round_id % cfg["test_interval"] == 0 or round_id == cfg["num_rounds"]
@@ -811,17 +835,15 @@ def run_federated_once(
                 method: evaluate_accuracy(dataset_name, models[method], data, cfg)
                 for method in methods
             }
-            if regular_eval:
-                for method in methods:
+            for method, accuracy in current_accuracy.items():
+                if regular_eval:
                     accuracy_records.append(
-                        {
-                            **record_key(method, round_id),
-                            "test_accuracy": current_accuracy[method],
-                        }
+                        {**record_key(method, round_id), "test_accuracy": accuracy}
                     )
-            if final_eval:
-                for method in methods:
-                    final_windows[method].append(current_accuracy[method])
+                if final_eval:
+                    final_windows[method].append(accuracy)
+                    diagnostics_by_method[method]["final_window_accuracy"] = accuracy
+        round_records.extend(diagnostics_by_method.values())
 
         if round_id == 1 or round_id % 10 == 0 or round_id == cfg["num_rounds"]:
             elapsed = (time.time() - start_time) / 60.0
@@ -840,8 +862,7 @@ def run_federated_once(
             {
                 "dataset": cfg["dataset"],
                 "scenario": scenario,
-                "epsilon": stream_id,
-                "delta": 1e-5,
+                "stream_id": stream_id,
                 "method": method,
                 "seed": seed,
                 "final_accuracy_last10_rounds": (
@@ -850,7 +871,7 @@ def run_federated_once(
                 "best_recorded_accuracy": float(np.max(recorded)),
                 "parameter_dim": parameter_dim,
                 "clipping_threshold": clipping_threshold,
-                "accounting_mode": "utility_proxy",
+                "noise_multiplier": sigma_nom,
                 "dimension_normalized_noise": True,
             }
         )

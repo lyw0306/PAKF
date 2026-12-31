@@ -30,7 +30,9 @@ class Scenario:
 
 
 def training_config(args):
+    common.configure_determinism(args.deterministic)
     cfg = common.base_config(args.dataset)
+    cfg["deterministic"] = args.deterministic
     if args.quick:
         cfg.update(
             quick_mode=True,
@@ -84,6 +86,8 @@ def check_config(output, args, cfg, methods, scenarios, compute_mse):
         "dataset": args.dataset,
         "device": str(common.DEVICE),
         "torch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "cudnn_version": torch.backends.cudnn.version() if common.DEVICE.type == "cuda" else None,
         "numpy_version": np.__version__,
         "data_dir": str(args.data_dir.resolve()),
         "methods": methods,

@@ -31,6 +31,7 @@ def phase_summary(tables, ratios, rounds):
                     "round_end": end,
                     "participation_probability": p,
                     "method": method,
+                    "n_mr": len(errors),
                     "mean_estimation_mse": errors["estimation_mse"].mean(),
                     "mean_testing_accuracy": accuracy["test_accuracy"].mean(),
                     "mean_active_clients": diagnostics["active_clients"].mean(),
@@ -52,16 +53,9 @@ def main():
     setting = Scenario("time_varying_p", 4.0, 1, PHASES)
     tables = run_experiment(args, output, cfg, METHODS, [setting])
     ratios = metrics.mse_ratios(tables["mse"])
-    sheets = {
-        "summary_by_seed": tables["summary"],
-        "summary_mean_std": metrics.accuracy_summary(tables["summary"], by=("dataset", "method")),
-        "accuracy_trajectory": tables["accuracy"],
-        "estimation_mse": tables["mse"],
-        "gain_trajectory": tables["gain"],
-        "round_diagnostics": tables["round"],
-        "phase_summary": phase_summary(tables, ratios, cfg["num_rounds"]),
-        "mr_by_seed": ratios,
-    }
+    sheets = metrics.result_sheets(tables, metrics.accuracy_summary(tables["summary"]), ratios)
+    sheets["phase_summary"] = phase_summary(tables, ratios, cfg["num_rounds"])
+    sheets["config"] = metrics.config_table(cfg, [setting])
     suffix = "_fast" if args.dataset == "cifar10" else ""
     write_workbook(output / f"exp4_{args.dataset}_temporal_filtering{suffix}.xlsx", sheets)
 
