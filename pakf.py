@@ -1,6 +1,9 @@
-"""Scalar gain recursion for PAKF and the two adaptive baselines."""
+"""Scalar gain recursion for the full-model experiments."""
 
 import math
+
+
+ADAPTIVE_FILTERS = {"PAKF", "PAKF-AvgK", "PAKF-ExpK", "DiSK-FL"}
 
 
 def noise_std(sigma_nom: float, clipping: float, count: float, dimension: int) -> float:
@@ -23,10 +26,11 @@ def filter_gain(
 ) -> tuple[float, float]:
     """Return the gain and posterior variance, both before the model update.
 
-    All variances are per coordinate. Only the count is known from this round
-    when computing the gain. The squared innovation comes from the last nonempty round.
+    The innovation is from the last nonempty round. All variances are per
+    coordinate. For ExpK pass the current expected count as mean_count,
+    for AvgK the schedule average. PAKF uses the observed count.
     """
-    if method not in {"PAKF", "PAKF-AvgK", "DiSK-FL"}:
+    if method not in ADAPTIVE_FILTERS:
         raise ValueError(f"Unknown filter: {method}")
 
     if count <= 0:

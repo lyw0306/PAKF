@@ -9,6 +9,8 @@
 *.log
 *.tmp
 config.json
+accounting.json
+settings.json
 seed_*.json
 pilot_alpha_*.json
 

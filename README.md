@@ -6,8 +6,13 @@ Participation-Aware Kalman Filtering for Differentially Private Federated Learni
 Two rounds with the same participation probability can have quite different
 numbers of clients. PAKF uses the realized count to decide how much weight
 to give the incoming aggregate. The gain calculation is in [pakf.py](pakf.py).
-To see what changes when the server uses the average count instead, run
-Experiment 4 and compare PAKF with PAKF-AvgK.
+Experiment 4 compares the realized count with two alternatives, the
+average over the schedule (AvgK) and the expected count in the current
+phase (ExpK).
+
+**Table IV(a)** uses full models on both datasets. **Table IV(b)** compares
+the full CIFAR-10 model at a prescribed noise level and a separate MNIST
+classifier trained on frozen features at a fixed client-level privacy budget.
 
 ## Setup
 
@@ -23,8 +28,8 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests
 ```
 
-The tests need no data. To download the datasets, run these commands from
-the repository root. You can omit the dataset you do not plan to use.
+The tests need no data. To download the datasets, run the following commands
+from the repository root. You can omit the dataset you do not plan to use.
 
 ```bash
 python -c "from torchvision.datasets import MNIST; MNIST('data', train=True, download=True); MNIST('data', train=False, download=True)"
@@ -48,8 +53,8 @@ This runs four rounds with four clients and one seed. Look for the
 `results/quick/exp4_time_varying/mnist/exp4_mnist_temporal_filtering.xlsx`.
 With this small schedule, no client checks in during rounds 2 and 4.
 Those phases have a test accuracy but no gain or MSE ratio.
-Omit `--quick` for the paper settings.
-Each command accepts either `--dataset mnist` or `--dataset cifar10`.
+Omit `--quick` for the paper settings. The full-model commands accept either
+dataset. The fixed-budget run uses MNIST only.
 
 | Experiment | Command | Paper |
 | --- | --- | --- |
@@ -58,12 +63,14 @@ Each command accepts either `--dataset mnist` or `--dataset cifar10`.
 | Participation sweep | `python exp2_participation.py --dataset cifar10` | Fig. 3(a,b) |
 | Observation error at fixed checkpoints | `python exp2_decomposition.py --dataset cifar10` | Fig. 3(c,d) |
 | Federated optimizers | `python exp3_optimizers.py --dataset cifar10` | Fig. 4, Table III |
-| Time-varying participation | `python exp4_time_varying.py --dataset cifar10` | Fig. 5, Table IV |
+| Time-varying participation, full MNIST model | `python exp4_time_varying.py --dataset mnist` | Fig. 5(a–c), Table IV(a) |
+| Time-varying participation, full CIFAR-10 model | `python exp4_time_varying.py --dataset cifar10` | Fig. 5(d–f), Table IV(a,b) |
+| MNIST classifier at a fixed budget | `python exp4_budget_mnist.py` | Table IV(b) |
 
 Experiment 3 runs the default setting on both datasets. On CIFAR-10 it
 also runs the challenging setting with Dirichlet concentration 0.1 and
-nominal noise 4. In Experiment 4, nominal noise stays at 4 and the
-participation probabilities are 0.5, 0.1, 0.4 and 0.2 in four equal phases.
+nominal noise 4. Experiment 4 uses participation probabilities of 0.5,
+0.1, 0.4 and 0.2 in four equal phases.
 
 Results go to `results/<experiment>/<dataset>/`. The `config` sheet lists
 the settings for each case. The accompanying `config.json` records the
@@ -73,12 +80,12 @@ and batches. Choose a fresh `--output-dir` when changing the code, inputs
 or settings, including when upgrading from an earlier release.
 
 The default GPU settings use TF32 and cuDNN benchmarking. To request
-deterministic PyTorch operations on the same setup, add `--deterministic`.
+deterministic PyTorch operations for the full models, add `--deterministic`.
 This disables benchmarking and raises an error if a required operation
 has no deterministic implementation. Results can vary across hardware
 and software versions.
 
-## Training settings
+## Full-model training
 
 We hold out 10% of the training data and partition the rest among 100 clients
 by label using a Dirichlet distribution with concentration 0.5 by default.
@@ -132,7 +139,11 @@ last nonempty round's squared innovation divided by $d$, initially zero.
   by $0.04P+0.4I$. The sampling term is $(1+1/(bQ))P/K_t$, with batch
   size $b$ and local steps $Q$. The gain lies in $[0.08,0.92]$.
 - **PAKF-AvgK** uses 30 in both count terms of the gain throughout
-  Experiment 4. The actual aggregate and its noise still use $K_t$.
+  Experiment 4.
+- **PAKF-ExpK** uses $Np_t$, or 50, 10, 40 and 20 in the four phases.
+  We run this comparison on CIFAR-10 and in the fixed-budget MNIST
+  experiment. Each filter maintains its own history. Both AvgK and ExpK
+  still use $K_t$ to form the aggregate and scale its noise.
 - **DiSK-FL** is our single-aggregate adaptation of DiSK. It uses $pN$,
   increment $0.015P+0.025I$, sampling term $P/(pN)$ and gain range
   $[0.08,0.85]$. It omits the two-point gradient evaluation.
@@ -146,15 +157,63 @@ $\sigma_{\mathrm{nom}}C/(K_t\sqrt{d})$ per coordinate. Experiment 2 uses
 $\sigma_{\mathrm{nom}}=p/0.3$ to keep the leading noise energy fixed.
 `stream_id` selects the random stream for check-ins, local sampling and
 noise. The participation sweep uses the same stream at every probability.
-The nominal multiplier is recorded in `round_diagnostics.noise_multiplier`.
+The nominal multiplier is stored in `round_diagnostics.noise_multiplier`.
 
-These scripts simulate aggregation locally and compare utility at matched
-perturbation levels. They use $\sigma_t=\sigma_{\mathrm{nom}}/\sqrt{d}<1$.
-The paper's privacy bound assumes $\sigma_t\geq1$, hidden client identities
-and filter settings derived from public data or previously accounted
-releases. The training-client pilot and reference gradients are offline
-measurements. The simulator does not implement secure aggregation or
-compute an end-to-end privacy budget.
+The full-model runs compare utility at matched perturbation levels with
+$\sigma_t=\sigma_{\mathrm{nom}}/\sqrt{d}<1$. The training-client pilot
+and reference gradients are offline measurements. Theorem 1 requires
+$\sigma_t\geq 1$ and public or previously accounted filter settings.
+We use that calibration in the following experiment.
+
+## Fixed-budget MNIST classification
+
+[exp4_budget_mnist.py](exp4_budget_mnist.py) runs independently of the
+full-model experiments. To check the budget without data, or to check
+the local MNIST splits without training, use the following commands.
+
+```bash
+python exp4_budget_mnist.py --account-only
+python exp4_budget_mnist.py --check --data-dir data
+```
+
+The [accountant](pakf_accountant.py) mixes the conditional RDP bounds
+over the binomial count distribution, including zero. It composes all
+60 rounds at each integer order from 2 to 64 before converting to DP.
+For $\delta=10^{-5}$ and a target of $\epsilon=8$, rounding the calibrated
+multiplier up to five decimals gives $\sigma=3.04838$. The best order is
+4 and the resulting bound is 7.99998443. Each coordinate of the mean
+receives Gaussian noise with standard deviation $\sigma C/K_t$.
+
+The script trains the MNIST feature extractor for three epochs on 3,000
+public examples using the split and optimizer from Experiment 2. It freezes
+the extractor, centers each 128-dimensional feature vector using the other
+3,000 public examples, and normalizes it to unit length. The same public
+split supplies 40 simulated clients for calibration.
+
+| Setting | Value in the paper |
+| --- | --- |
+| Clipping radius, 90th percentile of initial gradient norms | 0.6822 |
+| Initial variance, median squared norm divided by 1,290 | $2.43\times10^{-4}$ |
+| Peak stepsize, $2/\lambda_{\max}(Z^\top Z/n)$ for the public design matrix with bias column | 1.9964 |
+| Classifier | Zero-initialized softmax, 1,290 weights and biases |
+| Client data | 54,000 examples, 100 clients, Dirichlet concentration 0.5 |
+| Local update | One SGD step, batch size 64, cross-entropy |
+| Training | 15 rounds per phase, cosine decay to 10% of the peak |
+
+The script computes the first three values from the public data. The four
+methods are DP-FedAvg, DP-FedAvg-EMA, PAKF-ExpK and PAKF. Only the
+classifier is updated during federated training. Run IDs 2026–2028 fix
+partitions with seeds 2126–2128. Each run draws fresh check-ins,
+mini-batches and Gaussian noise, shared across the four methods for paired
+comparisons. A new run can give different accuracies.
+
+The bound applies to one training trajectory of one method under zero-out
+adjacency and hidden client identities. It does not cover a joint release
+of the paired runs. The code simulates aggregation locally.
+
+Results are in `results/exp4_budget/mnist/`. The `--account-only` command
+writes `accounting.json`. The training command also writes `summary.xlsx`,
+including `rdp_by_order`, `rdp_by_phase` and the public calibration in `config`.
 
 ## Checking the results
 
@@ -167,8 +226,8 @@ evaluations in `accuracy_by_seed`, with round 0 denoting initialization.
 `rounds_to_target` is the first recorded crossing of the mean curve.
 The targets in Table III are 98% on MNIST and 60% or 45% on CIFAR-10.
 
-**MSE ratio (MR).** In Experiments 1 and 4 each method has its own reference
-gradient at its pre-update model. We use the same 5,000 training examples,
+**MSE ratio (MR).** For the full models in Experiments 1 and 4, each method has
+its own reference gradient at its pre-update model. We use the same 5,000 training examples,
 weighted equally, and label-smoothed cross-entropy in evaluation mode,
 without augmentation, dropout or weight decay. [metrics.py](metrics.py)
 pairs each per-coordinate MSE with DP-FedAvg at the same setting, seed and
@@ -193,10 +252,56 @@ over checkpoints. `prediction_curve_rel` uses the full-participation
 estimates and the conditional count law. `paper_numbers` reports the maximum
 relative prediction error, Gaussian shares and changes in total fluctuation.
 
-**Fig. 5 and Table IV.** In `phase_summary` the counts and gains are
-arithmetic means, accuracy uses scheduled evaluations, and MR is a geometric
-mean. For the second CIFAR-10 phase, the paper reports mean gains of 0.48
-and 0.75 for PAKF and PAKF-AvgK, with MR of 0.30 and 0.61, respectively.
+### Fig. 5 and Table IV
+
+The full-model workbooks are in `results/exp4_time_varying/<dataset>/`.
+Both use nominal noise 4. The MNIST phases last 75 rounds and the
+CIFAR-10 phases last 125. Fig. 5 shows the original four methods.
+The CIFAR-10 command also trains ExpK for Table IV. All five methods
+use the same initial pilot. No earlier results are required.
+
+| Workbook sheet | What to compare |
+| --- | --- |
+| `phase_summary` | Table IV(a). Counts and gains are arithmetic means. MR is a geometric mean over paired evaluations. |
+| `round_diagnostics` | `active_clients` is the realized count. `gain_count` is the count used in the adaptive gain. Compare rounds 125 and 126 on CIFAR-10. |
+| `sparse_count_groups` | Mean gain and Gaussian noise energy below, at and above the expected count in phase 2. |
+| `expk_comparison` | CIFAR-10 MR for PAKF and ExpK. `n_lower` counts paired evaluations with a lower PAKF error. A positive `reduction_pct` favors PAKF. |
+| `accuracy_comparison` | Sparse-phase and final accuracy, including the CIFAR-10 columns of Table IV(b). |
+| `matching_by_seed` and `gain_matching` | One-step Gaussian noise energy for the observed gains and for a random permutation within each run and phase. |
+
+For the sparse phase on CIFAR-10 (rounds 126–250), each run contributes
+six scheduled accuracy measurements and 13 MR evaluations. The paper
+reports a 14.6% lower MR for PAKF than ExpK. When fewer than ten clients
+participated, PAKF had a lower MR at all 19 paired evaluations. ExpK had
+the higher final accuracy (68.58% vs. 67.90%).
+
+For the **MNIST columns of Table IV(b)** use `final_summary` in the
+fixed-budget workbook. Accuracy is measured every round. Sparse accuracy
+averages rounds 16–30 and final accuracy averages rounds 51–60. Both
+parts of Table IV(b) report the mean and sample standard deviation of
+the three run averages. Multiply accuracy fractions by 100. In the MNIST
+runs, PAKF and ExpK averaged 58.70% and 56.28% in the sparse phase and
+finished at 75.44% and 73.48%, respectively.
+
+For gain matching, `matched_energy` averages
+$(\kappa_t\sigma_{\mathrm{nom}}C/K_t)^2$ over nonempty rounds within
+each run and phase. The expected energy for a random permutation of
+the gains is the product of the means of $\kappa_t^2$ and
+$(\sigma_{\mathrm{nom}}C/K_t)^2$. Average both energies across runs
+before computing the reduction. The phase 2 reductions were 25.39% on
+MNIST and 26.83% on CIFAR-10.
+
+The training commands compute these comparisons automatically. To repeat
+the analysis on a saved full-model workbook, use
+[exp4_analysis.py](exp4_analysis.py).
+
+```bash
+python exp4_analysis.py results/exp4_time_varying/cifar10/exp4_cifar10_temporal_filtering_fast.xlsx
+```
+
+This writes a separate `*_analysis.xlsx` file next to the input.
+Workbooks from the previous release have no ExpK rows, so their output
+omits `expk_comparison`.
 
 All workbook statistics use unsmoothed records. For Fig. 5 only, we smooth
 each seed within each phase before aggregating across seeds. Centered

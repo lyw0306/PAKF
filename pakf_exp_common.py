@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import datasets
 
-from pakf import filter_gain, noise_std
+from pakf import ADAPTIVE_FILTERS, filter_gain, noise_std
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -729,6 +729,7 @@ def run_federated_once(
                 **gain_row,
                 "participation_probability": p_t,
                 "active_clients": active_count,
+                "gain_count": None,
                 "noise_multiplier": sigma_nom,
                 "noise_std_per_coordinate": None,
                 "dp_noise_contribution": None,
@@ -750,14 +751,17 @@ def run_federated_once(
                 gain = None
             elif method == "DP-FedAvg-EMA":
                 gain = cfg["ema_gain"]
-            elif method in {"PAKF", "PAKF-AvgK", "DiSK-FL"}:
+            elif method in ADAPTIVE_FILTERS:
+                # ExpK follows the schedule. The shared noise above always uses the realized count.
+                mean_k = cfg["num_clients"] * p_t if method == "PAKF-ExpK" else average_k
+                diagnostics["gain_count"] = active_count if method == "PAKF" else mean_k
                 gain, filter_p[method] = filter_gain(
                     method,
                     filter_p[method],
                     previous_innovation[method],
                     pilot_var,
                     active_count,
-                    average_k,
+                    mean_k,
                     sigma_nom,
                     parameter_dim,
                     cfg,
@@ -780,7 +784,7 @@ def run_federated_once(
             innovation = None
             if method in {"DP-FedAvg", "DP-FedProx"}:
                 direction = observation
-            elif method in {"DP-FedAvg-EMA", "PAKF", "PAKF-AvgK", "DiSK-FL"}:
+            elif method == "DP-FedAvg-EMA" or method in ADAPTIVE_FILTERS:
                 innovation = state_mse(observation, g_hat[method], parameter_dim)
                 previous_innovation[method] = innovation
                 g_hat[method] = convex_combine(g_hat[method], observation, gain)

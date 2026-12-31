@@ -16,10 +16,11 @@ METHODS = ("DP-FedAvg", "DP-FedProx", "DP-FedAdam", "DP-FedAvg-EMA", "DiSK-FL", 
 
 
 class EmptyRoundTests(unittest.TestCase):
-    def simulate(self, schedule, observation=1.0):
+    def simulate(self, schedule, observation=1.0, methods=METHODS, clipping=6.0):
         cfg = common.base_config("mnist")
         cfg.update(
             num_clients=2,
+            clipping_threshold=clipping,
             num_rounds=len(schedule),
             test_interval=1,
             reference_interval=1,
@@ -40,7 +41,7 @@ class EmptyRoundTests(unittest.TestCase):
             patch.object(
                 common,
                 "init_models",
-                return_value=(model, {m: copy.deepcopy(model) for m in METHODS}),
+                return_value=(model, {m: copy.deepcopy(model) for m in methods}),
             ),
             patch.object(common, "evaluate_accuracy", side_effect=readout),
             patch.object(
@@ -56,7 +57,7 @@ class EmptyRoundTests(unittest.TestCase):
         ):
             rng.return_value.random.return_value = np.array([0.25, 0.5])
             result = common.run_federated_once(
-                "mnist", cfg, {}, [], METHODS, 2026, 1, schedule, 1.0, 0.1, "test"
+                "mnist", cfg, {}, [], methods, 2026, 1, schedule, 1.0, 0.1, "test"
             )
         return result, noise.call_count, observe.call_count
 
@@ -107,6 +108,23 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertEqual(len(rows["mse"]), len(METHODS))
         self.assertTrue(all(r["gain"] is None for r in rows["gain"]))
         self.assertTrue(all(r["final_accuracy_last10_rounds"] == 0 for r in rows["summary"]))
+
+    def test_expk_changes_the_gain_count_only(self):
+        methods = ("PAKF", "PAKF-AvgK", "PAKF-ExpK")
+        # With two clients and draws 0.25 and 0.5, counts are 2, 0, 1.
+        result, draws, calls = self.simulate([0.75, 0.1, 0.4], methods=methods, clipping=0.1)
+        self.assertEqual((draws, calls), (2, 6))
+        rows = {(r["round"], r["method"]): r for r in result["round"]}
+        for m, initial, last in zip(methods, (2, 2.5 / 3, 1.5), (1, 2.5 / 3, 0.8)):
+            self.assertAlmostEqual(rows[1, m]["gain_count"], initial)
+            self.assertIsNone(rows[2, m]["gain_count"])
+            self.assertAlmostEqual(rows[3, m]["gain_count"], last)
+            self.assertEqual(rows[1, m]["noise_std_per_coordinate"], 0.05)
+            self.assertEqual(rows[3, m]["noise_std_per_coordinate"], 0.1)
+        self.assertLess(rows[1, "PAKF-AvgK"]["gain"], rows[1, "PAKF-ExpK"]["gain"])
+        self.assertLess(rows[1, "PAKF-ExpK"]["gain"], rows[1, "PAKF"]["gain"])
+        control, _, _ = self.simulate([0.75, 0.4], methods=("PAKF-ExpK",), clipping=0.1)
+        self.assertEqual(rows[3, "PAKF-ExpK"]["gain"], control["round"][-1]["gain"])
 
     def test_filter_uses_the_fractional_mean_count(self):
         cfg = common.base_config("mnist")
