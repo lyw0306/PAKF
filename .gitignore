@@ -1,0 +1,25 @@
+# Local data, training records and checkpoints
+/data/
+/results/
+*.pt
+*.pth
+*.xlsx
+*.npz
+*.csv
+*.log
+*.tmp
+config.json
+seed_*.json
+pilot_alpha_*.json
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.env
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
